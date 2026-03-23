@@ -1,0 +1,429 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © ketqlkngo
+//@version = 5
+
+strategy(title = "Trend Rider v1.1 Pro - 执行修正版", overlay = true, initial_capital = 10000, default_qty_type = strategy.fixed, default_qty_value = 1, commission_type = strategy.commission.percent, commission_value = 0.08, slippage = 15, pyramiding = 0, calc_on_order_fills = true, calc_on_every_tick = false)
+// ======================================================================
+// Trend Rider v1.1 Professional Edition - 执行修正版
+//
+// 重点修正：
+// 1. 使用 strategy.exit(stop=...) 提交真实止损/跟踪止损订单，避免“计算价”和“执行价”脱节
+// 2. 交易统计改为在 closed trade 落地后更新，避免未平仓单污染胜率与总交易数
+// 3. 入场改为 pending -> filled 两阶段初始化，降低内部状态先于真实持仓的问题
+// 4. Dashboard 仅在 barstate.islast 刷新，避免说明与行为不一致
+// 5. 持仓时间改为基于时间戳计算小时数，兼容非分钟周期
+// ======================================================================
+
+// ─────────────────────────────────────────────────────────────
+// 1) 核心参数
+// ─────────────────────────────────────────────────────────────
+groupCore = "核心参数（决定策略表现）"
+dcLen        = input.int(48, "Donchian 突破周期", minval = 10, maxval = 200, group = groupCore, tooltip = "48根1H K线 = 2天。价格突破2天高/低点时入场。越大越保守、信号越少。")
+atrLen       = input.int(14, "ATR 长度", minval = 5, group = groupCore)
+slATRMult    = input.float(2.0, "止损 ATR 倍数", step = 0.25, minval = 0.5, group = groupCore, tooltip = "入场时止损距离 = ATR × 此值。越大止损越远、胜率越高但盈亏比下降。")
+trailATRMult = input.float(3.0, "Trailing ATR 倍数", step = 0.25, minval = 1.0, group = groupCore, tooltip = "跟踪止盈距离 = ATR × 此值。越小锁利越紧、越大让趋势跑得越远。")
+
+// ─────────────────────────────────────────────────────────────
+// 2) 趋势过滤器
+// ─────────────────────────────────────────────────────────────
+groupFilter  = "趋势过滤"
+useADX       = input.bool(true, "启用 ADX 过滤", group = groupFilter, tooltip = "ADX > 阈值时才允许入场，过滤震荡市的假突破")
+adxLen       = input.int(14, "ADX 长度", minval = 5, group = groupFilter)
+adxThresh    = input.float(25.0, "ADX 最低阈值", step = 1.0, group = groupFilter, tooltip = "25是优化值（从20提高）。要求更强的趋势，提高信号质量。")
+useDynamicADX = input.bool(true, "使用动态ADX过滤", group = groupFilter, tooltip = "ADX需要同时高于阈值AND高于自身移动平均，防止趋势衰减时入场")
+useVolFilter = input.bool(true, "启用波动率过滤", group = groupFilter, tooltip = "过滤低波动环境，这些环境下突破往往失败")
+volThresh    = input.float(30.0, "波动率百分位阈值", step = 5.0, group = groupFilter, tooltip = "ATR百分位低于此值时跳过入场。30表示只在波动率前70%时交易")
+
+// ─────────────────────────────────────────────────────────────
+// 3) 风险管理
+// ─────────────────────────────────────────────────────────────
+groupRisk    = "风控"
+riskPct      = input.float(1.5, "单笔风险 %", step = 0.25, minval = 0.1, maxval = 5.0, group = groupRisk, tooltip = "每笔交易最大亏损占账户百分比。1-2%是职业标准。")
+maxDailyDD   = input.float(5.0, "日最大回撤 %", step = 0.5, group = groupRisk)
+maxConsecL   = input.int(4, "连亏N笔暂停", minval = 2, group = groupRisk)
+cooldownBars = input.int(6, "亏损后冷却期(bars)", minval = 0, group = groupRisk, tooltip = "止损出场后等N根bar再允许入场，避免被来回打")
+
+// ─────────────────────────────────────────────────────────────
+// 4) 显示设置
+// ─────────────────────────────────────────────────────────────
+groupDisp = "显示"
+showDC    = input.bool(true, "显示 Donchian 通道", group = groupDisp)
+showTrail = input.bool(true, "显示 Trailing Stop", group = groupDisp)
+showDash  = input.bool(true, "显示 Dashboard", group = groupDisp)
+
+// ─────────────────────────────────────────────────────────────
+// 5) 计算模块
+// ─────────────────────────────────────────────────────────────
+dcHigh = ta.highest(high, dcLen)[1]
+dcLow  = ta.lowest(low, dcLen)[1]
+dcMid  = (dcHigh + dcLow) / 2.0
+atr    = ta.atr(atrLen)
+[plusDI, minusDI, adxVal] = ta.dmi(adxLen, adxLen)
+adxMA          = (useDynamicADX or showDash) ? ta.sma(adxVal, adxLen) : na
+adxRising      = adxVal > adxMA
+adxTrendOK     = useADX ? (useDynamicADX ? (adxVal >= adxThresh and adxRising) : (adxVal >= adxThresh)) : true
+atrPercentile  = (useVolFilter or showDash) ? ta.percentrank(atr, 100) : 0.0
+volOK          = (not useVolFilter) or (atrPercentile >= volThresh)
+trendOK        = adxTrendOK and volOK
+breakoutLong   = close > dcHigh and trendOK
+breakoutShort  = close < dcLow and trendOK
+
+// ─────────────────────────────────────────────────────────────
+// 6) 风险引擎与统计
+// ─────────────────────────────────────────────────────────────
+var int   consecLosses           = 0
+var float dayStartEquity         = strategy.equity
+var bool  paused                 = false
+var int   barsSinceExit          = 999
+var int   totalTrades            = 0
+var int   totalWins              = 0
+var float biggestWinR            = 0.0
+var float biggestLossR           = 0.0
+var float totalR                 = 0.0
+var float maeWorst               = 0.0
+var float mfeAvg                 = 0.0
+var int   mfeCount               = 0
+var float peakEquity             = strategy.initial_capital
+var float maxDrawdown            = 0.0
+var int   lastProcessedClosedCnt = 0
+var bool  pendingReversalExit    = false
+
+isNewDay = ta.change(time("D")) != 0
+if isNewDay
+    dayStartEquity := strategy.equity
+    paused := false
+    consecLosses := 0
+
+dayDD = dayStartEquity > 0 ? ((dayStartEquity - strategy.equity) / dayStartEquity * 100.0) : 0.0
+peakEquity := math.max(peakEquity, strategy.equity)
+maxDrawdown := math.max(maxDrawdown, peakEquity > 0 ? ((peakEquity - strategy.equity) / peakEquity * 100.0) : 0.0)
+if dayDD >= maxDailyDD or consecLosses >= maxConsecL
+    paused := true
+
+barsSinceExit += 1
+canTrade = not paused and barsSinceExit >= cooldownBars
+
+// ─────────────────────────────────────────────────────────────
+// 7) 仓位状态
+// ─────────────────────────────────────────────────────────────
+var int   posDir          = 0
+var float entryPx         = na
+var int   entryTimeMs     = na
+var float initSL          = na
+var float trailSL         = na
+var float riskPerUnit     = na
+var int   barsInPos       = 0
+var float tradeMFE        = 0.0
+var float tradeMAE        = 0.0
+var float lastTrailSL     = na
+var int   pendingDir      = 0
+var float pendingEntryPx  = na
+var float pendingInitSL   = na
+var float pendingRiskUnit = na
+var int   pendingEntryMs  = na
+
+actualPosition = strategy.position_size
+
+resetPositionState() =>
+    posDir := 0
+    entryPx := na
+    entryTimeMs := na
+    initSL := na
+    trailSL := na
+    riskPerUnit := na
+    barsInPos := 0
+    tradeMFE := 0.0
+    tradeMAE := 0.0
+    lastTrailSL := na
+
+resetPendingState() =>
+    pendingDir := 0
+    pendingEntryPx := na
+    pendingInitSL := na
+    pendingRiskUnit := na
+    pendingEntryMs := na
+
+// ─────────────────────────────────────────────────────────────
+// 8) closed trade 对账（优先于状态纠偏）
+// ─────────────────────────────────────────────────────────────
+if barstate.isconfirmed and strategy.closedtrades > lastProcessedClosedCnt and posDir != 0
+    tradeIdx = strategy.closedtrades - 1
+    exitPx = strategy.closedtrades.exit_price(tradeIdx)
+    pnl = posDir == 1 ? (exitPx - entryPx) : (entryPx - exitPx)
+    rMultiple = riskPerUnit > 0 ? pnl / riskPerUnit : 0.0
+
+    mfeAvg := (mfeAvg * mfeCount + tradeMFE) / (mfeCount + 1)
+    mfeCount += 1
+    maeWorst := math.min(maeWorst, tradeMAE)
+
+    totalTrades += 1
+    if rMultiple >= 0
+        totalWins += 1
+        consecLosses := 0
+        biggestWinR := math.max(biggestWinR, rMultiple)
+    else
+        consecLosses += 1
+        biggestLossR := math.min(biggestLossR, rMultiple)
+
+    totalR += rMultiple
+    barsSinceExit := pendingReversalExit ? cooldownBars : 0
+
+    alert((pendingReversalExit ? "🔄 反转出场 " : (rMultiple >= 0 ? "✅ 跟踪止盈 " : "❌ 触发止损 ")) +
+          (posDir == 1 ? "多头" : "空头") + " | " + syminfo.ticker +
+          " | 入场=" + str.tostring(entryPx, "#.##") +
+          " | 出场=" + str.tostring(exitPx, "#.##") +
+          " | 结果=" + str.tostring(rMultiple, "#.##") + "R" +
+          " | 持仓=" + str.tostring(barsInPos) + "根K线" +
+          " | MFE=" + str.tostring(tradeMFE, "#.##") + "R" +
+          " | MAE=" + str.tostring(tradeMAE, "#.##") + "R",
+          alert.freq_once_per_bar_close)
+
+    resetPositionState()
+    pendingReversalExit := false
+    lastProcessedClosedCnt := strategy.closedtrades
+
+// ─────────────────────────────────────────────────────────────
+// 9) 仓位同步与入场后初始化
+// ─────────────────────────────────────────────────────────────
+if barstate.isconfirmed
+    if actualPosition > 0 and posDir == 0
+        posDir := 1
+        entryPx := na(pendingEntryPx) ? strategy.position_avg_price : pendingEntryPx
+        entryTimeMs := na(pendingEntryMs) ? time : pendingEntryMs
+        riskPerUnit := na(pendingRiskUnit) ? atr * slATRMult : pendingRiskUnit
+        initSL := na(pendingInitSL) ? (entryPx - riskPerUnit) : pendingInitSL
+        trailSL := initSL
+        lastTrailSL := initSL
+        barsInPos := 0
+        tradeMFE := 0.0
+        tradeMAE := 0.0
+        resetPendingState()
+        pendingReversalExit := false
+
+    else if actualPosition < 0 and posDir == 0
+        posDir := -1
+        entryPx := na(pendingEntryPx) ? strategy.position_avg_price : pendingEntryPx
+        entryTimeMs := na(pendingEntryMs) ? time : pendingEntryMs
+        riskPerUnit := na(pendingRiskUnit) ? atr * slATRMult : pendingRiskUnit
+        initSL := na(pendingInitSL) ? (entryPx + riskPerUnit) : pendingInitSL
+        trailSL := initSL
+        lastTrailSL := initSL
+        barsInPos := 0
+        tradeMFE := 0.0
+        tradeMAE := 0.0
+        resetPendingState()
+        pendingReversalExit := false
+
+    else if actualPosition == 0 and posDir == 0 and pendingDir != 0 and strategy.opentrades == 0
+        resetPendingState()
+
+// ─────────────────────────────────────────────────────────────
+// 10) 入场逻辑（pending -> filled）
+// ─────────────────────────────────────────────────────────────
+if barstate.isconfirmed and posDir == 0 and pendingDir == 0 and actualPosition == 0 and canTrade
+    stopDist = atr * slATRMult
+    if stopDist > 0 and not na(atr)
+        riskAmt = strategy.equity * (riskPct / 100.0)
+        qty = riskAmt / stopDist
+
+        if breakoutLong
+            strategy.entry("L", strategy.long, qty = qty, comment = "Long Entry")
+            pendingDir := 1
+            pendingEntryPx := close
+            pendingInitSL := close - stopDist
+            pendingRiskUnit := stopDist
+            pendingEntryMs := time
+
+            alert("🟢 做多入场 | " + syminfo.ticker +
+                  " | 信号价=" + str.tostring(close, "#.##") +
+                  " | 预设止损=" + str.tostring(pendingInitSL, "#.##") +
+                  " | ATR=" + str.tostring(atr, "#.##") +
+                  " | 风险=" + str.tostring(riskPct) + "%" +
+                  " | 数量=" + str.tostring(qty, "#.###") +
+                  " | ADX=" + str.tostring(adxVal, "#.0") +
+                  " | ATR分位=" + str.tostring(atrPercentile, "#.0"),
+                  alert.freq_once_per_bar_close)
+
+        else if breakoutShort
+            strategy.entry("S", strategy.short, qty = qty, comment = "Short Entry")
+            pendingDir := -1
+            pendingEntryPx := close
+            pendingInitSL := close + stopDist
+            pendingRiskUnit := stopDist
+            pendingEntryMs := time
+
+            alert("🔴 做空入场 | " + syminfo.ticker +
+                  " | 信号价=" + str.tostring(close, "#.##") +
+                  " | 预设止损=" + str.tostring(pendingInitSL, "#.##") +
+                  " | ATR=" + str.tostring(atr, "#.##") +
+                  " | 风险=" + str.tostring(riskPct) + "%" +
+                  " | 数量=" + str.tostring(qty, "#.###") +
+                  " | ADX=" + str.tostring(adxVal, "#.0") +
+                  " | ATR分位=" + str.tostring(atrPercentile, "#.0"),
+                  alert.freq_once_per_bar_close)
+
+// ─────────────────────────────────────────────────────────────
+// 11) 持仓期指标跟踪
+// ─────────────────────────────────────────────────────────────
+if posDir != 0
+    barsInPos += 1
+    if not na(entryPx) and riskPerUnit > 0
+        if posDir == 1
+            mae = (low - entryPx) / riskPerUnit
+            mfe = (high - entryPx) / riskPerUnit
+            tradeMAE := math.min(tradeMAE, mae)
+            tradeMFE := math.max(tradeMFE, mfe)
+        else
+            mae = (entryPx - high) / riskPerUnit
+            mfe = (entryPx - low) / riskPerUnit
+            tradeMAE := math.min(tradeMAE, mae)
+            tradeMFE := math.max(tradeMFE, mfe)
+
+// ─────────────────────────────────────────────────────────────
+// 12) 跟踪止损与真实 stop 订单提交
+// ─────────────────────────────────────────────────────────────
+if barstate.isconfirmed and posDir == 1 and not na(entryPx) and not na(riskPerUnit)
+    newTrail = high - atr * trailATRMult
+    oldSL = trailSL
+    trailSL := math.max(trailSL, newTrail)
+
+    if oldSL < entryPx and trailSL >= entryPx
+        alert("🔒 已保本 | 多头 | " + syminfo.ticker +
+              " | 止损移至=" + str.tostring(trailSL, "#.##") +
+              " | 入场=" + str.tostring(entryPx, "#.##"),
+              alert.freq_once_per_bar_close)
+
+    if na(lastTrailSL)
+        lastTrailSL := oldSL
+
+    slMove = riskPerUnit > 0 ? (trailSL - lastTrailSL) / riskPerUnit : 0.0
+    if slMove >= 0.5
+        curLockedR = (trailSL - entryPx) / riskPerUnit
+        alert("📊 止损上移 | 多头 | 止损=" + str.tostring(trailSL, "#.##") +
+              " | 已锁定≈" + str.tostring(curLockedR, "#.##") + "R",
+              alert.freq_once_per_bar_close)
+        lastTrailSL := trailSL
+
+if barstate.isconfirmed and posDir == -1 and not na(entryPx) and not na(riskPerUnit)
+    newTrail = low + atr * trailATRMult
+    oldSL = trailSL
+    trailSL := math.min(trailSL, newTrail)
+
+    if oldSL > entryPx and trailSL <= entryPx
+        alert("🔒 已保本 | 空头 | " + syminfo.ticker +
+              " | 止损移至=" + str.tostring(trailSL, "#.##") +
+              " | 入场=" + str.tostring(entryPx, "#.##"),
+              alert.freq_once_per_bar_close)
+
+    if na(lastTrailSL)
+        lastTrailSL := oldSL
+
+    slMove = riskPerUnit > 0 ? (lastTrailSL - trailSL) / riskPerUnit : 0.0
+    if slMove >= 0.5
+        curLockedR = (entryPx - trailSL) / riskPerUnit
+        alert("📊 止损下移 | 空头 | 止损=" + str.tostring(trailSL, "#.##") +
+              " | 已锁定≈" + str.tostring(curLockedR, "#.##") + "R",
+              alert.freq_once_per_bar_close)
+        lastTrailSL := trailSL
+
+activeSL = posDir == 1 ? math.max(initSL, trailSL) : posDir == -1 ? math.min(initSL, trailSL) : na
+
+if posDir == 1 and not na(activeSL)
+    strategy.exit("XL", from_entry = "L", stop = activeSL, comment = activeSL > entryPx ? "Trailing Stop" : "Initial Stop")
+if posDir == -1 and not na(activeSL)
+    strategy.exit("XS", from_entry = "S", stop = activeSL, comment = activeSL < entryPx ? "Trailing Stop" : "Initial Stop")
+
+// ─────────────────────────────────────────────────────────────
+// 13) 反转出场逻辑
+// ─────────────────────────────────────────────────────────────
+if barstate.isconfirmed and posDir != 0
+    reverseLong = posDir == -1 and close > dcHigh
+    reverseShort = posDir == 1 and close < dcLow
+
+    if reverseLong or reverseShort
+        pendingReversalExit := true
+        if posDir == 1
+            strategy.close("L", comment = "反转")
+        else
+            strategy.close("S", comment = "反转")
+
+// ─────────────────────────────────────────────────────────────
+// 14) 图表绘制
+// ─────────────────────────────────────────────────────────────
+pDCH = plot(showDC ? dcHigh : na, title = "DC高点", color = color.new(#26A69A, 30), linewidth = 1)
+pDCL = plot(showDC ? dcLow : na, title = "DC低点", color = color.new(#EF5350, 30), linewidth = 1)
+pDCM = plot(showDC ? dcMid : na, title = "DC中线", color = color.new(#78909C, 60), linewidth = 1)
+fill(pDCH, pDCL, color = color.new(#78909C, 93), title = "DC填充")
+plot(showTrail and posDir != 0 ? activeSL : na, "激活止损", color = posDir == 1 ? #EF5350 : #26A69A, linewidth = 2, style = plot.style_stepline_diamond)
+plot(posDir != 0 ? entryPx : na, "入场价", color = color.new(color.white, 50), linewidth = 1, style = plot.style_linebr)
+plotshape(breakoutLong and posDir == 0 and pendingDir == 0 and canTrade and barstate.isconfirmed, title = "做多", style = shape.arrowup, location = location.belowbar, color = #00E676, size = size.normal, text = "多")
+plotshape(breakoutShort and posDir == 0 and pendingDir == 0 and canTrade and barstate.isconfirmed, title = "做空", style = shape.arrowdown, location = location.abovebar, color = #FF1744, size = size.normal, text = "空")
+bgcolor(paused ? color.new(#FF1744, 93) : na, title = "暂停背景")
+barcolor(posDir == 1 and adxVal >= adxThresh ? color.new(#00E676, 50) : posDir == -1 and adxVal >= adxThresh ? color.new(#FF1744, 50) : na, title = "趋势K线颜色")
+
+// ─────────────────────────────────────────────────────────────
+// 15) Dashboard
+// ─────────────────────────────────────────────────────────────
+var table dash = na
+if showDash and na(dash)
+    dash := table.new(position.top_right, 2, 16, border_width = 1)
+
+winRate = totalTrades > 0 ? (float(totalWins) / float(totalTrades) * 100.0) : 0.0
+avgR = totalTrades > 0 ? totalR / totalTrades : 0.0
+curR = posDir != 0 and not na(entryPx) and riskPerUnit > 0 ? ((posDir == 1 ? (close - entryPx) : (entryPx - close)) / riskPerUnit) : 0.0
+trendDir = adxVal >= adxThresh ? (plusDI > minusDI ? "▲ 上涨" : "▼ 下跌") : "— 震荡"
+holdHours = posDir != 0 and not na(entryTimeMs) ? ((time - entryTimeMs) / 3600000.0) : na
+
+if showDash and not na(dash) and barstate.islast
+    table.cell(dash, 0, 0, "Trend Rider Pro", text_color = color.white, bgcolor = #1565C0, text_size = size.normal)
+    table.cell(dash, 1, 0, paused ? "⛔ 已暂停" : "✅ 运行中", text_color = color.white, bgcolor = paused ? #D32F2F : #2E7D32, text_size = size.normal)
+
+    table.cell(dash, 0, 1, "ADX", text_color = color.white, bgcolor = #37474F)
+    table.cell(dash, 1, 1, str.tostring(adxVal, "#.0") + " " + trendDir, text_color = adxVal >= adxThresh ? #00E676 : #FFD600, bgcolor = #37474F)
+
+    table.cell(dash, 0, 2, "ADX动态", text_color = color.white, bgcolor = #455A64)
+    table.cell(dash, 1, 2, "MA=" + str.tostring(adxMA, "#.0") + (adxRising ? " ↗" : " ↘"), text_color = adxRising ? #00E676 : #FF6B6B, bgcolor = #455A64)
+
+    table.cell(dash, 0, 3, "波动率", text_color = color.white, bgcolor = #37474F)
+    table.cell(dash, 1, 3, "分位=" + str.tostring(atrPercentile, "#.0") + "%", text_color = atrPercentile >= volThresh ? #00E676 : #FFD600, bgcolor = #37474F)
+
+    table.cell(dash, 0, 4, "DC 高/低", text_color = color.white, bgcolor = #455A64)
+    table.cell(dash, 1, 4, str.tostring(dcHigh, "#.##") + " / " + str.tostring(dcLow, "#.##"), text_color = color.white, bgcolor = #455A64)
+
+    table.cell(dash, 0, 5, "ATR", text_color = color.white, bgcolor = #37474F)
+    table.cell(dash, 1, 5, str.tostring(atr, "#.##") + " (" + str.tostring(atr / close * 100, "#.##") + "%)", text_color = color.white, bgcolor = #37474F)
+
+    table.cell(dash, 0, 6, "持仓", text_color = color.white, bgcolor = #263238)
+    table.cell(dash, 1, 6, posDir == 1 ? "🟢 多头" : posDir == -1 ? "🔴 空头" : pendingDir == 1 ? "🟩 待成交" : pendingDir == -1 ? "🟥 待成交" : "⬜ 空仓", text_color = color.white, bgcolor = #263238, text_size = size.normal)
+
+    table.cell(dash, 0, 7, "入场价", text_color = color.white, bgcolor = #37474F)
+    table.cell(dash, 1, 7, posDir != 0 ? str.tostring(entryPx, "#.##") : pendingDir != 0 ? str.tostring(pendingEntryPx, "#.##") + "*" : "—", text_color = color.white, bgcolor = #37474F)
+
+    table.cell(dash, 0, 8, "止损", text_color = color.white, bgcolor = #455A64)
+    table.cell(dash, 1, 8, posDir != 0 ? str.tostring(activeSL, "#.##") : pendingDir != 0 ? str.tostring(pendingInitSL, "#.##") + "*" : "—", text_color = #FF1744, bgcolor = #455A64)
+
+    table.cell(dash, 0, 9, "当前R", text_color = color.white, bgcolor = #37474F)
+    table.cell(dash, 1, 9, posDir != 0 ? str.tostring(curR, "#.##") + "R" : "—", text_color = curR >= 0 ? #00E676 : #FF1744, bgcolor = #37474F)
+
+    table.cell(dash, 0, 10, "持仓时间", text_color = color.white, bgcolor = #455A64)
+    table.cell(dash, 1, 10, posDir != 0 and not na(holdHours) ? (str.tostring(barsInPos) + "根 / " + str.tostring(holdHours, "#.#") + "h") : "—", text_color = color.white, bgcolor = #455A64)
+
+    table.cell(dash, 0, 11, "交易统计", text_color = color.white, bgcolor = #263238)
+    table.cell(dash, 1, 11, str.tostring(totalTrades) + "笔 | 胜率: " + str.tostring(winRate, "#.0") + "%", text_color = winRate >= 40 ? #00E676 : #FFD600, bgcolor = #263238)
+
+    table.cell(dash, 0, 12, "平均R / 总R", text_color = color.white, bgcolor = #37474F)
+    table.cell(dash, 1, 12, str.tostring(avgR, "#.##") + "R / " + str.tostring(totalR, "#.#") + "R", text_color = avgR >= 0 ? #00E676 : #FF1744, bgcolor = #37474F)
+
+    table.cell(dash, 0, 13, "最佳/最差", text_color = color.white, bgcolor = #455A64)
+    table.cell(dash, 1, 13, "+" + str.tostring(biggestWinR, "#.#") + "R / " + str.tostring(biggestLossR, "#.#") + "R", text_color = color.white, bgcolor = #455A64)
+
+    table.cell(dash, 0, 14, "MFE平均/MAE最差", text_color = color.white, bgcolor = #37474F)
+    table.cell(dash, 1, 14, str.tostring(mfeAvg, "#.##") + "R / " + str.tostring(maeWorst, "#.##") + "R", text_color = color.white, bgcolor = #37474F)
+
+    table.cell(dash, 0, 15, "权益|日撤|最大撤", text_color = color.white, bgcolor = #263238)
+    table.cell(dash, 1, 15,
+         "$" + str.tostring(strategy.equity, "#") +
+         " | " + str.tostring(dayDD, "#.#") + "%" +
+         " | " + str.tostring(maxDrawdown, "#.#") + "%",
+         text_color = maxDrawdown > 20 ? #FF1744 : dayDD > maxDailyDD * 0.7 ? #FFD600 : #00E676,
+         bgcolor = #263238)
