@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>2026 AI 发展趋势｜交互可视化</title>
+  <style>
+    :root {
+      --bg: #070b17;
+      --panel: rgba(255, 255, 255, 0.08);
+      --panel-strong: rgba(255, 255, 255, 0.14);
+      --text: #eef3ff;
+      --muted: #9bb1d9;
+      --accent: #6fe7ff;
+      --accent2: #b388ff;
+      --accent3: #7affc1;
+      --shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
+      --radius: 18px;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Inter", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+      color: var(--text);
+      background: radial-gradient(circle at 20% 20%, #102a5b 0, transparent 35%),
+                  radial-gradient(circle at 80% 0%, #34176e 0, transparent 30%),
+                  linear-gradient(165deg, #060a14 0%, #0b1430 50%, #081023 100%);
+      min-height: 100vh;
+      padding: 24px;
+      overflow-x: hidden;
+    }
+
+    .orb {
+      position: fixed;
+      width: 280px;
+      height: 280px;
+      border-radius: 50%;
+      filter: blur(55px);
+      z-index: -1;
+      opacity: 0.5;
+      animation: float 12s ease-in-out infinite;
+    }
+    .orb.one { background: #1ac8ff; top: -80px; left: -50px; }
+    .orb.two { background: #9a5cff; right: 5%; top: 18%; animation-delay: -4s; }
+    .orb.three { background: #00dba7; bottom: 2%; left: 12%; animation-delay: -8s; }
+
+    @keyframes float {
+      0%,100% { transform: translateY(0) scale(1); }
+      50% { transform: translateY(18px) scale(1.08); }
+    }
+
+    .container { max-width: 1200px; margin: 0 auto; }
+
+    header {
+      background: linear-gradient(120deg, rgba(111,231,255,0.16), rgba(179,136,255,0.14));
+      border: 1px solid rgba(255,255,255,0.2);
+      border-radius: 24px;
+      padding: 28px;
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(8px);
+    }
+
+    h1 { margin: 0 0 8px; font-size: clamp(1.6rem, 2.8vw, 2.8rem); }
+    .sub { color: var(--muted); margin: 0; line-height: 1.7; }
+
+    .controls {
+      margin-top: 20px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    button {
+      color: var(--text);
+      background: rgba(255,255,255,0.08);
+      border: 1px solid rgba(255,255,255,0.26);
+      padding: 10px 14px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: .24s ease;
+    }
+    button:hover { transform: translateY(-1px); background: rgba(255,255,255,0.18); }
+    button.active { background: linear-gradient(120deg, #33cfff, #8f76ff); border-color: transparent; }
+
+    .layout {
+      margin-top: 20px;
+      display: grid;
+      gap: 16px;
+      grid-template-columns: 1.2fr 1fr;
+    }
+
+    .panel {
+      background: var(--panel);
+      border: 1px solid rgba(255,255,255,0.14);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(8px);
+      padding: 18px;
+    }
+
+    .panel h2 { margin: 0 0 14px; font-size: 1.1rem; }
+
+    .cards {
+      margin-top: 16px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--panel-strong);
+      border: 1px solid rgba(255,255,255,0.16);
+      border-radius: 14px;
+      padding: 14px;
+      transition: .24s ease;
+    }
+    .card:hover { transform: translateY(-4px); }
+    .card h3 { margin: 0 0 8px; font-size: 1rem; }
+    .card p { margin: 0; color: #c7d6f5; line-height: 1.65; font-size: .92rem; }
+
+    .kpi {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin-top: 8px;
+    }
+    .kpi > div {
+      background: rgba(255,255,255,0.09);
+      border-radius: 12px;
+      padding: 12px;
+      border: 1px solid rgba(255,255,255,0.12);
+    }
+    .kpi strong { font-size: 1.25rem; }
+    .kpi span { display: block; color: var(--muted); font-size: .82rem; margin-top: 4px; }
+
+    canvas { width: 100%; height: 400px; display: block; }
+
+    .legend {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 8px;
+      color: var(--muted);
+      font-size: .88rem;
+    }
+    .dot {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      margin-right: 6px;
+    }
+
+    .foot {
+      margin-top: 14px;
+      color: #8aa3d8;
+      font-size: 0.84rem;
+      line-height: 1.6;
+    }
+
+    @media (max-width: 980px) {
+      .layout { grid-template-columns: 1fr; }
+      canvas { height: 340px; }
+      .kpi { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="orb one"></div>
+  <div class="orb two"></div>
+  <div class="orb three"></div>
+
+  <main class="container">
+    <header>
+      <h1>2026 AI 发展趋势全景图</h1>
+      <p class="sub">
+        一个聚焦“技术成熟度 × 商业落地 × 社会影响”的交互页面。点击趋势按钮切换详情，查看雷达评分与影响指标，快速形成 2026 年 AI 战略判断。
+      </p>
+      <div class="controls" id="trendButtons"></div>
+    </header>
+
+    <section class="layout">
+      <article class="panel">
+        <h2 id="trendTitle">趋势详情</h2>
+        <p id="trendDesc" class="sub"></p>
+
+        <div class="kpi" id="kpis"></div>
+
+        <div class="cards" id="highlights"></div>
+      </article>
+
+      <aside class="panel">
+        <h2>趋势雷达评分</h2>
+        <canvas id="radar" width="540" height="400"></canvas>
+        <div class="legend">
+          <span><i class="dot" style="background:#6fe7ff"></i>技术成熟度</span>
+          <span><i class="dot" style="background:#b388ff"></i>商业可扩展性</span>
+          <span><i class="dot" style="background:#7affc1"></i>社会影响力</span>
+        </div>
+        <p class="foot">
+          注：评分为战略参考模型（0-100）。实际优先级应结合你的行业监管、数据资产与预算约束进行校准。
+        </p>
+      </aside>
+    </section>
+  </main>
+
+  <script>
+    const trends = [
+      {
+        name: "多模态 Agent 体系",
+        desc: "2026 年，企业将从‘单点问答’转向‘可编排 Agent 工作流’：模型不仅能理解图文音视频，还能跨系统执行任务，实现端到端自动化。",
+        score: [88, 84, 79],
+        kpis: [
+          { val: "45%+", label: "流程自动化增益" },
+          { val: "3-5x", label: "任务吞吐提升" },
+          { val: "中高", label: "组织变革强度" }
+        ],
+        points: [
+          ["跨模态推理", "从文档、表格、代码、语音中统一提取上下文，减少人工切换。"],
+          ["工具链编排", "通过 API、RPA、数据库连接，实现从洞察到执行的闭环。"],
+          ["可观测与治理", "Agent 日志、权限分层与回滚机制成为企业部署标配。"]
+        ]
+      },
+      {
+        name: "AI + 科学与工业研发",
+        desc: "生成式模型与仿真平台深度融合，在材料、药物、芯片、能源等领域持续提升研发效率，缩短验证周期。",
+        score: [82, 76, 86],
+        kpis: [
+          { val: "30%", label: "研发周期缩短" },
+          { val: "2x", label: "候选方案数量" },
+          { val: "高", label: "长期社会收益" }
+        ],
+        points: [
+          ["AI for Science", "基础模型协助假设生成与实验设计，科研发现路径更密集。"],
+          ["数字孪生", "先仿真后试验，降低高成本物理实验次数。"],
+          ["知识闭环", "实验反馈持续回注模型，形成行业私域知识壁垒。"]
+        ]
+      },
+      {
+        name: "主权 AI 与合规基础设施",
+        desc: "围绕数据主权、行业安全和可解释要求，2026 年将出现更多本地化部署、可审计模型与政策对齐工具链。",
+        score: [74, 81, 90],
+        kpis: [
+          { val: "50%+", label: "重点行业本地化部署" },
+          { val: "高", label: "监管驱动强度" },
+          { val: "关键", label: "风险控制价值" }
+        ],
+        points: [
+          ["模型审计", "输出可追踪、数据来源可核验，支持监管审查。"],
+          ["隐私计算", "联邦学习与机密计算用于跨域协同训练。"],
+          ["政策工程化", "将政策条款转译为模型策略与自动化校验规则。"]
+        ]
+      },
+      {
+        name: "端侧 AI 与个性化体验",
+        desc: "随着端侧算力与轻量模型能力提升，手机、PC、可穿戴设备将承载更多实时 AI 能力，实现低延迟、强隐私的个性化服务。",
+        score: [86, 88, 73],
+        kpis: [
+          { val: "<100ms", label: "本地交互时延" },
+          { val: "60%", label: "离线场景覆盖潜力" },
+          { val: "高", label: "消费级渗透速度" }
+        ],
+        points: [
+          ["本地推理", "关键场景无需联网即可完成生成与决策。"],
+          ["个人模型层", "用户偏好在端侧沉淀，提升连续体验。"],
+          ["软硬协同", "NPU 与系统调度优化成为设备差异化关键。"]
+        ]
+      }
+    ];
+
+    const buttonsWrap = document.getElementById('trendButtons');
+    const trendTitle = document.getElementById('trendTitle');
+    const trendDesc = document.getElementById('trendDesc');
+    const kpiWrap = document.getElementById('kpis');
+    const highlights = document.getElementById('highlights');
+
+    const canvas = document.getElementById('radar');
+    const ctx = canvas.getContext('2d');
+    let current = 0;
+
+    function renderButtons() {
+      buttonsWrap.innerHTML = '';
+      trends.forEach((t, i) => {
+        const btn = document.createElement('button');
+        btn.textContent = t.name;
+        if (i === current) btn.classList.add('active');
+        btn.addEventListener('click', () => {
+          current = i;
+          render();
+        });
+        buttonsWrap.appendChild(btn);
+      });
+    }
+
+    function renderInfo() {
+      const data = trends[current];
+      trendTitle.textContent = data.name;
+      trendDesc.textContent = data.desc;
+
+      kpiWrap.innerHTML = data.kpis.map(k => `
+        <div>
+          <strong>${k.val}</strong>
+          <span>${k.label}</span>
+        </div>
+      `).join('');
+
+      highlights.innerHTML = data.points.map(([title, text]) => `
+        <article class="card">
+          <h3>${title}</h3>
+          <p>${text}</p>
+        </article>
+      `).join('');
+    }
+
+    function drawRadar() {
+      const data = trends[current].score;
+      const labels = ["技术成熟度", "商业可扩展", "社会影响力"];
+      const colors = ['#6fe7ff', '#b388ff', '#7affc1'];
+
+      const w = canvas.width;
+      const h = canvas.height;
+      const cx = w / 2;
+      const cy = h / 2 + 10;
+      const radius = Math.min(w, h) * 0.32;
+
+      ctx.clearRect(0, 0, w, h);
+
+      for (let ring = 1; ring <= 5; ring++) {
+        const r = radius * (ring / 5);
+        ctx.beginPath();
+        for (let i = 0; i < 3; i++) {
+          const a = (-Math.PI / 2) + i * (Math.PI * 2 / 3);
+          const x = cx + Math.cos(a) * r;
+          const y = cy + Math.sin(a) * r;
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.closePath();
+        ctx.strokeStyle = 'rgba(255,255,255,0.13)';
+        ctx.stroke();
+      }
+
+      for (let i = 0; i < 3; i++) {
+        const a = (-Math.PI / 2) + i * (Math.PI * 2 / 3);
+        const x = cx + Math.cos(a) * radius;
+        const y = cy + Math.sin(a) * radius;
+
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(x, y);
+        ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+        ctx.stroke();
+
+        ctx.fillStyle = '#c7d6f5';
+        ctx.font = '14px sans-serif';
+        const tx = cx + Math.cos(a) * (radius + 28);
+        const ty = cy + Math.sin(a) * (radius + 28);
+        ctx.textAlign = 'center';
+        ctx.fillText(labels[i], tx, ty);
+      }
+
+      ctx.beginPath();
+      data.forEach((s, i) => {
+        const a = (-Math.PI / 2) + i * (Math.PI * 2 / 3);
+        const r = radius * (s / 100);
+        const x = cx + Math.cos(a) * r;
+        const y = cy + Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.closePath();
+      const gradient = ctx.createLinearGradient(0, 0, w, h);
+      gradient.addColorStop(0, 'rgba(111,231,255,0.32)');
+      gradient.addColorStop(1, 'rgba(179,136,255,0.28)');
+      ctx.fillStyle = gradient;
+      ctx.strokeStyle = '#8fcbff';
+      ctx.lineWidth = 2;
+      ctx.fill();
+      ctx.stroke();
+
+      data.forEach((s, i) => {
+        const a = (-Math.PI / 2) + i * (Math.PI * 2 / 3);
+        const r = radius * (s / 100);
+        const x = cx + Math.cos(a) * r;
+        const y = cy + Math.sin(a) * r;
+
+        ctx.beginPath();
+        ctx.arc(x, y, 6, 0, Math.PI * 2);
+        ctx.fillStyle = colors[i];
+        ctx.fill();
+
+        ctx.fillStyle = '#eef3ff';
+        ctx.font = 'bold 13px sans-serif';
+        ctx.fillText(String(s), x, y - 12);
+      });
+    }
+
+    function render() {
+      renderButtons();
+      renderInfo();
+      drawRadar();
+    }
+
+    render();
+    window.addEventListener('resize', drawRadar);
+  </script>
+</body>
+</html>
